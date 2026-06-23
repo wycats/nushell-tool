@@ -26,9 +26,18 @@ pub struct NuRunInput {
     #[serde(default)]
     pub args: Map<String, Value>,
     pub cwd: Option<PathBuf>,
+    pub cwd_source: Option<CwdSource>,
     pub timeout_ms: Option<u64>,
     pub row_limit: Option<usize>,
     pub byte_limit: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CwdSource {
+    ToolArgument,
+    CodexSandboxState,
+    ServerStartupCwd,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,7 +81,7 @@ impl NuRunner {
     pub fn run(&self, input: NuRunInput) -> Value {
         let started = Instant::now();
         let limits = normalize_limits(input.row_limit, input.byte_limit);
-        let cwd = input.cwd.unwrap_or_else(|| self.workspace_root.clone());
+        let (cwd, cwd_source) = self.resolve_cwd(input.cwd, input.cwd_source);
         let timeout = Duration::from_millis(input.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).max(1));
 
         if input.script.trim().is_empty() {
@@ -80,18 +89,27 @@ impl NuRunner {
                 "eval_error",
                 "script must not be empty",
                 &cwd,
+                cwd_source,
                 started.elapsed().as_millis(),
                 limits,
                 FailureExtras::default(),
             );
         }
 
-        match self.run_inner(&input.script, &input.args, &cwd, timeout, limits) {
+        match self.run_inner(
+            &input.script,
+            &input.args,
+            &cwd,
+            cwd_source,
+            timeout,
+            limits,
+        ) {
             Ok(result) => result,
             Err(error) => failure(
                 "internal_error",
                 &error.to_string(),
                 &cwd,
+                cwd_source,
                 started.elapsed().as_millis(),
                 limits,
                 FailureExtras::default(),
@@ -108,6 +126,7 @@ impl NuRunner {
                     "not_found",
                     &format!("result_id not found or expired: {}", input.result_id),
                     &self.workspace_root,
+                    CwdSource::ServerStartupCwd,
                     started.elapsed().as_millis(),
                     normalize_limits(None, None),
                     FailureExtras::default(),
@@ -118,6 +137,7 @@ impl NuRunner {
                     "internal_error",
                     &error.to_string(),
                     &self.workspace_root,
+                    CwdSource::ServerStartupCwd,
                     started.elapsed().as_millis(),
                     normalize_limits(None, None),
                     FailureExtras::default(),
@@ -158,8 +178,20 @@ impl NuRunner {
             "nu_version": nu_version,
             "platform": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
+            "server_startup_cwd": self.workspace_root,
             "server_version": env!("CARGO_PKG_VERSION")
         })
+    }
+
+    fn resolve_cwd(
+        &self,
+        cwd: Option<PathBuf>,
+        cwd_source: Option<CwdSource>,
+    ) -> (PathBuf, CwdSource) {
+        match cwd {
+            Some(cwd) => (cwd, cwd_source.unwrap_or(CwdSource::ToolArgument)),
+            None => (self.workspace_root.clone(), CwdSource::ServerStartupCwd),
+        }
     }
 
     fn run_inner(
@@ -167,6 +199,7 @@ impl NuRunner {
         script: &str,
         args: &Map<String, Value>,
         cwd: &PathBuf,
+        cwd_source: CwdSource,
         timeout: Duration,
         limits: EffectiveLimits,
     ) -> io::Result<Value> {
@@ -197,6 +230,7 @@ impl NuRunner {
                 "timeout",
                 &format!("nu execution exceeded {}ms", timeout.as_millis()),
                 cwd,
+                cwd_source,
                 proc.duration_ms,
                 limits,
                 FailureExtras {
@@ -214,6 +248,7 @@ impl NuRunner {
                     .unwrap_or("nu execution failed")
                     .trim(),
                 cwd,
+                cwd_source,
                 proc.duration_ms,
                 limits,
                 FailureExtras {
@@ -231,6 +266,7 @@ impl NuRunner {
                     "serialization_error",
                     &message,
                     cwd,
+                    cwd_source,
                     proc.duration_ms,
                     limits,
                     FailureExtras {
@@ -247,6 +283,7 @@ impl NuRunner {
                 "native_exit",
                 &format!("native command exited with code {}", native_exit.exit_code),
                 cwd,
+                cwd_source,
                 proc.duration_ms,
                 limits,
                 FailureExtras {
@@ -262,6 +299,7 @@ impl NuRunner {
             "ok": true,
             "result_id": result_id,
             "cwd": cwd,
+            "cwd_source": cwd_source,
             "duration_ms": proc.duration_ms,
             "limits": limits,
             "output": output
@@ -554,6 +592,7 @@ fn failure(
     kind: &str,
     message: &str,
     cwd: &PathBuf,
+    cwd_source: CwdSource,
     duration_ms: u128,
     limits: EffectiveLimits,
     extras: FailureExtras,
@@ -563,6 +602,7 @@ fn failure(
         "kind": kind,
         "message": message,
         "cwd": cwd,
+        "cwd_source": cwd_source,
         "duration_ms": duration_ms,
         "limits": limits
     });

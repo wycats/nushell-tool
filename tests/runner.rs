@@ -1,4 +1,4 @@
-use nushell_mcp_tool::runner::{NuPageInput, NuRunInput, NuRunner};
+use nushell_mcp_tool::runner::{CwdSource, NuPageInput, NuRunInput, NuRunner};
 use nushell_mcp_tool::store::ResultStore;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
@@ -17,6 +17,7 @@ fn run_input(script: &str) -> NuRunInput {
         script: script.to_string(),
         args: Map::new(),
         cwd: None,
+        cwd_source: None,
         timeout_ms: None,
         row_limit: None,
         byte_limit: None,
@@ -52,6 +53,19 @@ fn binds_structured_arguments_through_canonical_args() {
         result["output"]["value"]["quote"],
         "a 'single' and \"double\" quote"
     );
+}
+
+#[test]
+fn reports_cwd_source_from_runner_input() {
+    let (runner, _tempdir) = runner();
+    let mut input = run_input("'ok'");
+    input.cwd = Some(std::env::current_dir().expect("current dir"));
+    input.cwd_source = Some(CwdSource::CodexSandboxState);
+
+    let result = runner.run(input);
+
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["cwd_source"], "codex_sandbox_state");
 }
 
 #[test]

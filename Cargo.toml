@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "xtask"]
+resolver = "3"
+
 [package]
 name = "nushell-mcp-tool"
 version = "0.1.0"

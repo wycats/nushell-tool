@@ -70,12 +70,16 @@ Required input:
 Optional input:
 
 - `args`: JSON-compatible record exposed to the script as `$args`; defaults to `{}`.
-- `cwd`: working directory for the subprocess; defaults to the configured workspace root.
+- `cwd`: working directory for the subprocess. Explicit `cwd` wins. If omitted under Codex, the server uses `_meta["codex/sandbox-state-meta"].sandboxCwd` when Codex supplies it. If no host cwd metadata is available, the server falls back to its startup cwd and reports that fallback in `cwd_source`.
 - `timeout_ms`: maximum synchronous execution time for the call.
 - `row_limit`: maximum table/list rows returned in the first response; default `100`.
 - `byte_limit`: maximum scalar/text bytes returned inline; default `65536`.
 
 Argument values must not be interpolated into `script`. The server constructs execution so that `$args` is populated from an out-of-band serialized payload before the caller's script runs.
+
+Codex workspace context is a host integration, not part of portable MCP. The server advertises the Codex experimental capability `codex/sandbox-state-meta` so Codex can attach per-tool-call sandbox metadata. The v1 server reads only `sandboxCwd` from that metadata and uses it as the default `cwd` when the caller did not provide `cwd`.
+
+This host metadata is available on MCP tool calls. The v1 execution contract therefore exposes workspace-sensitive behavior through tools, not MCP resources.
 
 Example:
 
@@ -123,7 +127,7 @@ The server should expose Nu command discovery separately from execution:
 
 ## Execution Model
 
-For v1, the server spawns `nu` as a subprocess for each `nu_run` call. Each call gets its own explicit cwd, argument record, timeout, and output limits.
+For v1, the server spawns `nu` as a subprocess for each `nu_run` call. Each call gets its own resolved cwd, argument record, timeout, and output limits.
 
 The subprocess wrapper is responsible for:
 
@@ -144,6 +148,7 @@ Common response fields:
 - `ok`: boolean success marker.
 - `result_id`: opaque handle for pagination when retained output exists.
 - `cwd`: effective working directory.
+- `cwd_source`: why that cwd was selected; one of `tool_argument`, `codex_sandbox_state`, or `server_startup_cwd`.
 - `duration_ms`: measured execution duration.
 - `limits`: effective row and byte limits used for the response.
 - `output`: structured description of the returned value.
@@ -217,7 +222,9 @@ Native process exits are easiest to classify when the Nu program captures them a
 
 - `nu_run` accepts `script`, `args`, `cwd`, `timeout_ms`, `row_limit`, and `byte_limit`.
 - The script can read all caller-provided data through `$args` without shell interpolation.
+- Omitted `cwd` uses Codex `sandboxCwd` metadata when available and reports the selected `cwd_source`.
 - Table/list output returns a bounded first page and an actionable `nu_page` continuation when more data exists.
 - Scalar/text output reports truncation explicitly when byte limits are exceeded.
 - Parse errors, evaluation errors, timeouts, serialization failures, and captured native exits produce distinguishable failure envelopes.
 - The server exposes at least one command-discovery/help path sufficient for an agent to choose Nu-native commands for common filesystem and structured-data tasks.
+- `cargo run -p xtask -- smoke-mcp` validates the MCP stdio surface, advertised tools, Codex `sandboxCwd` metadata handling, `nu_run`, `nu_page`, and `nu_scope` against the local `nu` executable.

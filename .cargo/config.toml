@@ -1,0 +1,4 @@
+# Local Windows policy for this checkout:
+# avoid incremental-cache finalization warnings on this filesystem.
+[build]
+incremental = false
