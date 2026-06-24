@@ -1,10 +1,16 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
+
+const PLUGIN_NAME: &str = "nushell-mcp-tool";
+const MCP_SERVER_NAME: &str = "nushell";
+const SERVER_BINARY_NAME: &str = "nushell-mcp-tool";
+const CODEX_SANDBOX_STATE_META_CAPABILITY: &str = "codex/sandbox-state-meta";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -13,13 +19,25 @@ fn main() -> Result<()> {
             ensure_no_extra_args(args)?;
             smoke_mcp()
         }
+        Some("install-codex-plugin") => {
+            ensure_no_extra_args(args)?;
+            let install = install_codex_plugin()?;
+            print_install_summary(&install);
+            Ok(())
+        }
+        Some("smoke-codex-plugin") => {
+            ensure_no_extra_args(args)?;
+            smoke_codex_plugin()
+        }
         Some("__serve-mcp") => {
             ensure_no_extra_args(args)?;
             serve_mcp()
         }
         Some(command) => bail!("unknown xtask command: {command}"),
         None => {
-            eprintln!("usage: cargo run -p xtask -- smoke-mcp");
+            eprintln!(
+                "usage: cargo run -p xtask -- <smoke-mcp|install-codex-plugin|smoke-codex-plugin>"
+            );
             Ok(())
         }
     }
@@ -28,8 +46,158 @@ fn main() -> Result<()> {
 fn smoke_mcp() -> Result<()> {
     let repo_root = repo_root();
     let server_path = std::env::current_exe().context("failed to resolve current xtask binary")?;
+    let args = vec!["__serve-mcp".to_string()];
+    let client = McpClient::spawn(&server_path, &args, &repo_root)?;
+    let smoke = exercise_mcp(client, &repo_root)?;
 
-    let mut client = McpClient::spawn(&server_path, &repo_root)?;
+    println!("smoke-mcp ok");
+    println!("  server: {}", command_display(&server_path, &args));
+    println!("  tools: {}", smoke.tool_names.join(", "));
+    println!("  cwd_source: codex_sandbox_state");
+    println!("  cwd: {}", repo_root.display());
+    println!("  nu_version: {}", smoke.nu_version);
+
+    Ok(())
+}
+
+fn install_codex_plugin_command() -> Result<PluginInstall> {
+    let install = install_codex_plugin()?;
+    print_install_summary(&install);
+    Ok(install)
+}
+
+fn smoke_codex_plugin() -> Result<()> {
+    let repo_root = repo_root();
+    let install = install_codex_plugin_command()?;
+    let launch = plugin_mcp_launch(&install)?;
+    let client = McpClient::spawn(&launch.command, &launch.args, &launch.cwd)?;
+    let smoke = exercise_mcp(client, &repo_root)?;
+
+    println!("smoke-codex-plugin ok");
+    println!("  plugin: {}", install.plugin_root.display());
+    println!("  mcp_config: {}", install.mcp_config_path.display());
+    println!(
+        "  server: {}",
+        command_display(&launch.command, &launch.args)
+    );
+    println!("  process_cwd: {}", launch.cwd.display());
+    println!("  tools: {}", smoke.tool_names.join(", "));
+    println!("  cwd_source: codex_sandbox_state");
+    println!("  cwd: {}", repo_root.display());
+    println!("  nu_version: {}", smoke.nu_version);
+
+    Ok(())
+}
+
+fn install_codex_plugin() -> Result<PluginInstall> {
+    let repo_root = repo_root();
+    let plugin_root = plugin_root(&repo_root);
+    let bin_dir = plugin_root.join("bin");
+    let binary_path = bin_dir.join(server_binary_file_name());
+    let mcp_config_path = plugin_root.join(".mcp.json");
+
+    ensure!(
+        plugin_root.join(".codex-plugin/plugin.json").is_file(),
+        "plugin manifest is missing at {}",
+        plugin_root.join(".codex-plugin/plugin.json").display()
+    );
+
+    run_cargo(&["build", "-p", SERVER_BINARY_NAME], &repo_root)?;
+
+    let target_dir = cargo_target_dir(&repo_root)?;
+    let built_binary = target_dir.join("debug").join(server_binary_file_name());
+    ensure!(
+        built_binary.is_file(),
+        "expected built server binary at {}",
+        built_binary.display()
+    );
+
+    fs::create_dir_all(&bin_dir)
+        .with_context(|| format!("failed to create {}", bin_dir.display()))?;
+    fs::copy(&built_binary, &binary_path).with_context(|| {
+        format!(
+            "failed to copy {} to {}",
+            built_binary.display(),
+            binary_path.display()
+        )
+    })?;
+    write_generated_mcp_config(&mcp_config_path, &binary_path)?;
+
+    Ok(PluginInstall {
+        plugin_root,
+        binary_path,
+        mcp_config_path,
+    })
+}
+
+fn write_generated_mcp_config(config_path: &Path, binary_path: &Path) -> Result<()> {
+    let config = json!({
+        "mcpServers": {
+            MCP_SERVER_NAME: {
+                "command": binary_path.to_string_lossy(),
+                "args": [],
+                "cwd": ".",
+                "startup_timeout_sec": 60,
+                "tool_timeout_sec": 900
+            }
+        }
+    });
+    let encoded = format!("{}\n", serde_json::to_string_pretty(&config)?);
+    fs::write(config_path, encoded)
+        .with_context(|| format!("failed to write {}", config_path.display()))
+}
+
+fn plugin_mcp_launch(install: &PluginInstall) -> Result<McpLaunch> {
+    let config_text = fs::read_to_string(&install.mcp_config_path)
+        .with_context(|| format!("failed to read {}", install.mcp_config_path.display()))?;
+    let config: Value = serde_json::from_str(&config_text).with_context(|| {
+        format!(
+            "generated MCP config was not valid JSON: {}",
+            install.mcp_config_path.display()
+        )
+    })?;
+    let server = config
+        .pointer(&format!("/mcpServers/{MCP_SERVER_NAME}"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            anyhow!("generated MCP config did not include mcpServers.{MCP_SERVER_NAME}: {config}")
+        })?;
+    let command = server
+        .get("command")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("generated MCP config did not include a command: {config}"))?;
+    ensure!(
+        command == install.binary_path,
+        "generated MCP config command mismatch: expected {}, got {}",
+        install.binary_path.display(),
+        command.display()
+    );
+    let args = server
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| anyhow!("MCP server arg was not a string: {item}"))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let cwd = server
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(|cwd| resolve_config_cwd(&install.plugin_root, cwd))
+        .unwrap_or_else(|| install.plugin_root.clone());
+
+    Ok(McpLaunch { command, args, cwd })
+}
+
+fn exercise_mcp(mut client: McpClient, repo_root: &Path) -> Result<SmokeResult> {
     let initialize = client.request(
         "initialize",
         json!({
@@ -41,7 +209,7 @@ fn smoke_mcp() -> Result<()> {
             }
         }),
     )?;
-    require_experimental_capability(&initialize, "codex/sandbox-state-meta")?;
+    require_experimental_capability(&initialize, CODEX_SANDBOX_STATE_META_CAPABILITY)?;
     client.notify("notifications/initialized", json!({}))?;
 
     let tools = client.request("tools/list", json!({}))?;
@@ -58,10 +226,11 @@ fn smoke_mcp() -> Result<()> {
     let nu_version = version
         .get("nu_version")
         .and_then(Value::as_str)
-        .unwrap_or("unavailable");
+        .unwrap_or("unavailable")
+        .to_string();
 
     let metadata = json!({
-        "codex/sandbox-state-meta": {
+        CODEX_SANDBOX_STATE_META_CAPABILITY: {
             "sandboxCwd": repo_root.to_string_lossy()
         }
     });
@@ -86,7 +255,7 @@ fn smoke_mcp() -> Result<()> {
     );
     require_same_path(
         run.get("cwd").and_then(Value::as_str),
-        &repo_root,
+        repo_root,
         "nu_run cwd",
     )?;
     ensure!(
@@ -95,7 +264,7 @@ fn smoke_mcp() -> Result<()> {
     );
     require_same_path(
         run.pointer("/output/value/pwd").and_then(Value::as_str),
-        &repo_root,
+        repo_root,
         "nu_run pwd",
     )?;
 
@@ -161,18 +330,52 @@ fn smoke_mcp() -> Result<()> {
 
     client.shutdown()?;
 
-    println!("smoke-mcp ok");
-    println!("  server: {} __serve-mcp", server_path.display());
-    println!("  tools: {}", tool_names.join(", "));
-    println!("  cwd_source: codex_sandbox_state");
-    println!("  cwd: {}", repo_root.display());
-    println!("  nu_version: {nu_version}");
-
-    Ok(())
+    Ok(SmokeResult {
+        tool_names,
+        nu_version,
+    })
 }
 
 fn serve_mcp() -> Result<()> {
     tokio::runtime::Runtime::new()?.block_on(nushell_mcp_tool::mcp::serve_stdio())
+}
+
+fn run_cargo(args: &[&str], cwd: &Path) -> Result<()> {
+    let status = Command::new(cargo())
+        .args(args)
+        .current_dir(cwd)
+        .status()
+        .with_context(|| format!("failed to run cargo {}", args.join(" ")))?;
+    ensure!(
+        status.success(),
+        "cargo {} failed with status {status}",
+        args.join(" ")
+    );
+    Ok(())
+}
+
+fn cargo_target_dir(repo_root: &Path) -> Result<PathBuf> {
+    let output = Command::new(cargo())
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(repo_root)
+        .output()
+        .context("failed to run cargo metadata")?;
+    ensure!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: Value =
+        serde_json::from_slice(&output.stdout).context("cargo metadata output was not JSON")?;
+    metadata
+        .get("target_directory")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow!("cargo metadata did not include target_directory"))
+}
+
+fn cargo() -> String {
+    std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string())
 }
 
 fn ensure_no_extra_args(args: impl Iterator<Item = String>) -> Result<()> {
@@ -190,6 +393,38 @@ fn repo_root() -> PathBuf {
         .parent()
         .expect("xtask manifest has a parent directory")
         .to_path_buf()
+}
+
+fn plugin_root(repo_root: &Path) -> PathBuf {
+    repo_root.join("plugins").join(PLUGIN_NAME)
+}
+
+fn server_binary_file_name() -> String {
+    format!("{SERVER_BINARY_NAME}{}", std::env::consts::EXE_SUFFIX)
+}
+
+fn resolve_config_cwd(plugin_root: &Path, cwd: &str) -> PathBuf {
+    let cwd = PathBuf::from(cwd);
+    if cwd.is_absolute() {
+        cwd
+    } else {
+        plugin_root.join(cwd)
+    }
+}
+
+fn print_install_summary(install: &PluginInstall) {
+    println!("install-codex-plugin ok");
+    println!("  plugin: {}", install.plugin_root.display());
+    println!("  binary: {}", install.binary_path.display());
+    println!("  mcp_config: {}", install.mcp_config_path.display());
+}
+
+fn command_display(command: &Path, args: &[String]) -> String {
+    if args.is_empty() {
+        command.display().to_string()
+    } else {
+        format!("{} {}", command.display(), args.join(" "))
+    }
 }
 
 fn require_experimental_capability(response: &Value, capability: &str) -> Result<()> {
@@ -255,6 +490,23 @@ fn normalize_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
+struct PluginInstall {
+    plugin_root: PathBuf,
+    binary_path: PathBuf,
+    mcp_config_path: PathBuf,
+}
+
+struct McpLaunch {
+    command: PathBuf,
+    args: Vec<String>,
+    cwd: PathBuf,
+}
+
+struct SmokeResult {
+    tool_names: Vec<String>,
+    nu_version: String,
+}
+
 struct McpClient {
     child: Child,
     stdin: ChildStdin,
@@ -263,15 +515,21 @@ struct McpClient {
 }
 
 impl McpClient {
-    fn spawn(server_path: &Path, cwd: &Path) -> Result<Self> {
-        let mut child = Command::new(server_path)
-            .arg("__serve-mcp")
+    fn spawn(command: &Path, args: &[String], cwd: &Path) -> Result<Self> {
+        let mut child = Command::new(command)
+            .args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .with_context(|| format!("failed to spawn {}", server_path.display()))?;
+            .with_context(|| {
+                format!(
+                    "failed to spawn {} from {}",
+                    command_display(command, args),
+                    cwd.display()
+                )
+            })?;
 
         let stdin = child.stdin.take().context("server stdin was not piped")?;
         let stdout = child.stdout.take().context("server stdout was not piped")?;

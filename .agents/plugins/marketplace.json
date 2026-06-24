@@ -1,0 +1,20 @@
+{
+  "name": "nushell-tool-local",
+  "interface": {
+    "displayName": "Nushell Tool Local"
+  },
+  "plugins": [
+    {
+      "name": "nushell-mcp-tool",
+      "source": {
+        "source": "local",
+        "path": "./plugins/nushell-mcp-tool"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

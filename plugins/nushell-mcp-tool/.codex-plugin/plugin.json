@@ -1,0 +1,33 @@
+{
+  "name": "nushell-mcp-tool",
+  "version": "0.1.0",
+  "description": "Agent-oriented Nushell MCP execution tools for Codex.",
+  "author": {
+    "name": "wycats"
+  },
+  "license": "MIT",
+  "keywords": [
+    "codex",
+    "mcp",
+    "nushell",
+    "structured-execution"
+  ],
+  "skills": "./skills",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Nushell MCP Tool",
+    "shortDescription": "Structured Nushell execution for Codex.",
+    "longDescription": "Provides call-scoped Nushell MCP tools with structured args, bounded output, pagination, and Codex workspace cwd metadata.",
+    "developerName": "wycats",
+    "category": "Developer Tools",
+    "capabilities": [
+      "MCP Tools",
+      "Structured Execution"
+    ],
+    "defaultPrompt": [
+      "Inspect this workspace with Nushell.",
+      "List files as structured Nushell records.",
+      "Query Nushell command metadata."
+    ]
+  }
+}

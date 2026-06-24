@@ -1,1 +1,3 @@
 /target/
+/plugins/nushell-mcp-tool/.mcp.json
+/plugins/nushell-mcp-tool/bin/
