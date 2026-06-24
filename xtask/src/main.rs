@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PLUGIN_NAME: &str = "nushell-mcp-tool";
 const MCP_SERVER_NAME: &str = "nushell";
@@ -93,7 +93,7 @@ fn install_codex_plugin() -> Result<PluginInstall> {
     let repo_root = repo_root();
     let plugin_root = plugin_root(&repo_root);
     let bin_dir = plugin_root.join("bin");
-    let binary_path = bin_dir.join(server_binary_file_name());
+    let binary_path = bin_dir.join(generated_server_binary_file_name());
     let mcp_config_path = plugin_root.join(".mcp.json");
 
     ensure!(
@@ -121,6 +121,7 @@ fn install_codex_plugin() -> Result<PluginInstall> {
             binary_path.display()
         )
     })?;
+    cleanup_old_plugin_binaries(&bin_dir, &binary_path);
     write_generated_mcp_config(&mcp_config_path, &binary_path)?;
 
     Ok(PluginInstall {
@@ -310,6 +311,15 @@ fn exercise_mcp(mut client: McpClient, repo_root: &Path) -> Result<SmokeResult> 
             == Some(2),
         "second page did not start at offset 2: {second_page}"
     );
+    require_same_path(
+        second_page.get("cwd").and_then(Value::as_str),
+        repo_root,
+        "nu_page cwd",
+    )?;
+    ensure!(
+        second_page.get("cwd_source").and_then(Value::as_str) == Some("codex_sandbox_state"),
+        "nu_page did not preserve original Codex sandbox cwd source: {second_page}"
+    );
 
     let scope = structured_tool_result(&client.call_tool(
         "nu_scope",
@@ -401,6 +411,40 @@ fn plugin_root(repo_root: &Path) -> PathBuf {
 
 fn server_binary_file_name() -> String {
     format!("{SERVER_BINARY_NAME}{}", std::env::consts::EXE_SUFFIX)
+}
+
+fn generated_server_binary_file_name() -> String {
+    format!(
+        "{SERVER_BINARY_NAME}-{}{}",
+        current_unix_millis(),
+        std::env::consts::EXE_SUFFIX
+    )
+}
+
+fn current_unix_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn cleanup_old_plugin_binaries(bin_dir: &Path, current_binary: &Path) {
+    let Ok(entries) = fs::read_dir(bin_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == current_binary || !path.is_file() {
+            continue;
+        }
+        if path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.starts_with(SERVER_BINARY_NAME))
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 fn resolve_config_cwd(plugin_root: &Path, cwd: &str) -> PathBuf {

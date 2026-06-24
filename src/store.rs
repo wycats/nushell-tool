@@ -15,7 +15,15 @@ pub struct ResultStore {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-struct StoredResult {
+pub struct StoredResult {
+    created_at_ms: u128,
+    pub value: Value,
+    pub cwd: PathBuf,
+    pub cwd_source: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyStoredResult {
     created_at_ms: u128,
     value: Value,
 }
@@ -32,7 +40,7 @@ impl ResultStore {
         Self::new(std::env::temp_dir().join("nushell-mcp-tool-results"))
     }
 
-    pub fn put(&self, value: &Value) -> io::Result<String> {
+    pub fn put(&self, value: &Value, cwd: &Path, cwd_source: &str) -> io::Result<String> {
         self.cleanup();
         fs::create_dir_all(&self.root)?;
 
@@ -40,13 +48,15 @@ impl ResultStore {
         let stored = StoredResult {
             created_at_ms: now_ms(),
             value: value.clone(),
+            cwd: cwd.to_path_buf(),
+            cwd_source: cwd_source.to_string(),
         };
         fs::write(self.path_for(&result_id), serde_json::to_vec(&stored)?)?;
 
         Ok(result_id)
     }
 
-    pub fn get(&self, result_id: &str) -> io::Result<Option<Value>> {
+    pub fn get(&self, result_id: &str) -> io::Result<Option<StoredResult>> {
         if !is_valid_result_id(result_id) {
             return Ok(None);
         }
@@ -58,13 +68,25 @@ impl ResultStore {
             Err(error) => return Err(error),
         };
 
-        let stored: StoredResult = serde_json::from_slice(&raw)?;
+        let stored: StoredResult = match serde_json::from_slice(&raw) {
+            Ok(stored) => stored,
+            Err(error) => {
+                if let Ok(legacy) = serde_json::from_slice::<LegacyStoredResult>(&raw) {
+                    let _ = legacy.created_at_ms;
+                    let _ = legacy.value;
+                    let _ = fs::remove_file(path);
+                    return Ok(None);
+                }
+
+                return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+            }
+        };
         if now_ms().saturating_sub(stored.created_at_ms) > self.ttl.as_millis() {
             let _ = fs::remove_file(path);
             return Ok(None);
         }
 
-        Ok(Some(stored.value))
+        Ok(Some(stored))
     }
 
     fn path_for(&self, result_id: &str) -> PathBuf {

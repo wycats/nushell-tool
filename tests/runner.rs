@@ -1,6 +1,8 @@
 use nushell_mcp_tool::runner::{CwdSource, NuPageInput, NuRunInput, NuRunner};
 use nushell_mcp_tool::store::ResultStore;
 use serde_json::{Map, Value, json};
+use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
 fn runner() -> (NuRunner, TempDir) {
@@ -72,6 +74,9 @@ fn reports_cwd_source_from_runner_input() {
 fn returns_bounded_table_output_with_explicit_continuation() {
     let (runner, _tempdir) = runner();
     let mut input = run_input("1..5 | each { |n| {n: $n, label: $\"row-($n)\"} }");
+    let cwd = std::env::current_dir().expect("current dir");
+    input.cwd = Some(cwd.clone());
+    input.cwd_source = Some(CwdSource::CodexSandboxState);
     input.row_limit = Some(2);
 
     let result = runner.run(input);
@@ -95,12 +100,17 @@ fn returns_bounded_table_output_with_explicit_continuation() {
     assert_eq!(page["output"]["page"]["offset"], 2);
     assert_eq!(page["limits"]["row_limit"], 2);
     assert_eq!(page["limits"]["byte_limit"], 65_536);
+    assert_eq!(page["cwd"], json!(cwd));
+    assert_eq!(page["cwd_source"], "codex_sandbox_state");
 }
 
 #[test]
 fn truncates_scalar_text_by_byte_limit_and_pages_it() {
     let (runner, _tempdir) = runner();
     let mut input = run_input("'abcdef'");
+    let cwd = std::env::current_dir().expect("current dir");
+    input.cwd = Some(cwd.clone());
+    input.cwd_source = Some(CwdSource::ToolArgument);
     input.byte_limit = Some(3);
 
     let result = runner.run(input);
@@ -123,6 +133,56 @@ fn truncates_scalar_text_by_byte_limit_and_pages_it() {
     assert_eq!(page["output"]["preview"], "de");
     assert_eq!(page["limits"]["row_limit"], 100);
     assert_eq!(page["limits"]["byte_limit"], 2);
+    assert_eq!(page["cwd"], json!(cwd));
+    assert_eq!(page["cwd_source"], "tool_argument");
+}
+
+#[test]
+fn missing_page_result_omits_execution_provenance() {
+    let (runner, _tempdir) = runner();
+
+    let page = runner.page(NuPageInput {
+        result_id: "run_00000000-0000-0000-0000-000000000000".to_string(),
+        offset: None,
+        limit: None,
+    });
+
+    assert_eq!(page["ok"], false);
+    assert_eq!(page["kind"], "not_found");
+    assert!(page.get("cwd").is_none());
+    assert!(page.get("cwd_source").is_none());
+}
+
+#[test]
+fn legacy_page_result_without_provenance_is_unavailable() {
+    let tempdir = tempfile::Builder::new()
+        .prefix("nushell-mcp-tool-legacy-test-")
+        .tempdir()
+        .expect("create tempdir");
+    let store_root = tempdir.path().join("results");
+    fs::create_dir_all(&store_root).expect("create store root");
+    let result_id = "run_11111111-1111-1111-1111-111111111111";
+    fs::write(
+        store_root.join(format!("{result_id}.json")),
+        serde_json::to_vec(&json!({
+            "created_at_ms": now_ms(),
+            "value": [{"n": 1}, {"n": 2}]
+        }))
+        .expect("serialize legacy result"),
+    )
+    .expect("write legacy result");
+    let runner = NuRunner::with_store(ResultStore::new(store_root));
+
+    let page = runner.page(NuPageInput {
+        result_id: result_id.to_string(),
+        offset: Some(0),
+        limit: Some(1),
+    });
+
+    assert_eq!(page["ok"], false);
+    assert_eq!(page["kind"], "not_found");
+    assert!(page.get("cwd").is_none());
+    assert!(page.get("cwd_source").is_none());
 }
 
 #[test]
@@ -242,3 +302,10 @@ fn queries_nu_command_metadata() {
 }
 
 fn _assert_json_value(_: &Value) {}
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock should be after unix epoch")
+        .as_millis()
+}

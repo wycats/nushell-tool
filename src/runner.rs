@@ -40,6 +40,16 @@ pub enum CwdSource {
     ServerStartupCwd,
 }
 
+impl CwdSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ToolArgument => "tool_argument",
+            Self::CodexSandboxState => "codex_sandbox_state",
+            Self::ServerStartupCwd => "server_startup_cwd",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct NuPageInput {
     pub result_id: String,
@@ -60,6 +70,11 @@ struct ProcessResult {
     stderr: String,
     timed_out: bool,
     duration_ms: u128,
+}
+
+struct ResultProvenance {
+    cwd: PathBuf,
+    cwd_source: CwdSource,
 }
 
 impl NuRunner {
@@ -119,25 +134,21 @@ impl NuRunner {
 
     pub fn page(&self, input: NuPageInput) -> Value {
         let started = Instant::now();
-        let value = match self.store.get(&input.result_id) {
-            Ok(Some(value)) => value,
+        let stored = match self.store.get(&input.result_id) {
+            Ok(Some(stored)) => stored,
             Ok(None) => {
-                return failure(
+                return failure_without_provenance(
                     "not_found",
                     &format!("result_id not found or expired: {}", input.result_id),
-                    &self.workspace_root,
-                    CwdSource::ServerStartupCwd,
                     started.elapsed().as_millis(),
                     normalize_limits(None, None),
                     FailureExtras::default(),
                 );
             }
             Err(error) => {
-                return failure(
+                return failure_without_provenance(
                     "internal_error",
                     &error.to_string(),
-                    &self.workspace_root,
-                    CwdSource::ServerStartupCwd,
                     started.elapsed().as_millis(),
                     normalize_limits(None, None),
                     FailureExtras::default(),
@@ -147,13 +158,15 @@ impl NuRunner {
 
         let limit = input.limit.unwrap_or(DEFAULT_ROW_LIMIT).max(1);
         let offset = input.offset.unwrap_or(0);
-        let limits = page_limits(&value, limit);
-        let (output, result_id) = self.shape_output(&value, limits, offset, Some(&input.result_id));
+        let limits = page_limits(&stored.value, limit);
+        let (output, result_id) =
+            self.shape_output(&stored.value, limits, offset, Some(&input.result_id), None);
 
         json!({
             "ok": true,
             "result_id": result_id,
-            "cwd": self.workspace_root,
+            "cwd": stored.cwd,
+            "cwd_source": stored.cwd_source,
             "duration_ms": started.elapsed().as_millis(),
             "limits": limits,
             "output": output
@@ -294,7 +307,11 @@ impl NuRunner {
             ));
         }
 
-        let (output, result_id) = self.shape_output(&value, limits, 0, None);
+        let provenance = ResultProvenance {
+            cwd: cwd.clone(),
+            cwd_source,
+        };
+        let (output, result_id) = self.shape_output(&value, limits, 0, None, Some(&provenance));
         Ok(json!({
             "ok": true,
             "result_id": result_id,
@@ -312,11 +329,18 @@ impl NuRunner {
         limits: EffectiveLimits,
         offset: usize,
         existing_result_id: Option<&str>,
+        provenance: Option<&ResultProvenance>,
     ) -> (Value, Option<String>) {
         match value {
-            Value::Array(items) => self.shape_list(items, limits, offset, existing_result_id),
-            Value::String(text) => self.shape_text(text, limits, offset, existing_result_id),
-            Value::Object(_) => self.shape_record(value, limits, offset, existing_result_id),
+            Value::Array(items) => {
+                self.shape_list(items, limits, offset, existing_result_id, provenance)
+            }
+            Value::String(text) => {
+                self.shape_text(text, limits, offset, existing_result_id, provenance)
+            }
+            Value::Object(_) => {
+                self.shape_record(value, limits, offset, existing_result_id, provenance)
+            }
             _ => (json!({ "kind": "scalar", "value": value }), None),
         }
     }
@@ -327,6 +351,7 @@ impl NuRunner {
         limits: EffectiveLimits,
         offset: usize,
         existing_result_id: Option<&str>,
+        provenance: Option<&ResultProvenance>,
     ) -> (Value, Option<String>) {
         let end = offset.saturating_add(limits.row_limit).min(items.len());
         let rows = if offset >= items.len() {
@@ -337,8 +362,13 @@ impl NuRunner {
         let has_more = end < items.len();
         let result_id = if has_more {
             existing_result_id.map(str::to_string).or_else(|| {
+                let provenance = provenance.expect("new pageable result requires provenance");
                 self.store
-                    .put(&Value::Array(items.to_vec()))
+                    .put(
+                        &Value::Array(items.to_vec()),
+                        &provenance.cwd,
+                        provenance.cwd_source.as_str(),
+                    )
                     .expect("failed to store pageable result")
                     .into()
             })
@@ -386,6 +416,7 @@ impl NuRunner {
         limits: EffectiveLimits,
         offset: usize,
         existing_result_id: Option<&str>,
+        provenance: Option<&ResultProvenance>,
     ) -> (Value, Option<String>) {
         let byte_length = text.len();
         let truncated = offset.saturating_add(limits.byte_limit) < byte_length;
@@ -403,8 +434,13 @@ impl NuRunner {
         }
 
         let result_id = existing_result_id.map(str::to_string).or_else(|| {
+            let provenance = provenance.expect("new pageable result requires provenance");
             self.store
-                .put(&Value::String(text.to_string()))
+                .put(
+                    &Value::String(text.to_string()),
+                    &provenance.cwd,
+                    provenance.cwd_source.as_str(),
+                )
                 .expect("failed to store pageable result")
                 .into()
         });
@@ -431,6 +467,7 @@ impl NuRunner {
         limits: EffectiveLimits,
         offset: usize,
         existing_result_id: Option<&str>,
+        provenance: Option<&ResultProvenance>,
     ) -> (Value, Option<String>) {
         let encoded = serde_json::to_string(value).expect("serde_json::Value should serialize");
         if encoded.len() <= limits.byte_limit && offset == 0 {
@@ -444,8 +481,9 @@ impl NuRunner {
         }
 
         let result_id = existing_result_id.map(str::to_string).or_else(|| {
+            let provenance = provenance.expect("new pageable result requires provenance");
             self.store
-                .put(value)
+                .put(value, &provenance.cwd, provenance.cwd_source.as_str())
                 .expect("failed to store pageable result")
                 .into()
         });
@@ -607,6 +645,30 @@ fn failure(
         "limits": limits
     });
 
+    add_failure_extras(&mut value, extras);
+    value
+}
+
+fn failure_without_provenance(
+    kind: &str,
+    message: &str,
+    duration_ms: u128,
+    limits: EffectiveLimits,
+    extras: FailureExtras,
+) -> Value {
+    let mut value = json!({
+        "ok": false,
+        "kind": kind,
+        "message": message,
+        "duration_ms": duration_ms,
+        "limits": limits
+    });
+
+    add_failure_extras(&mut value, extras);
+    value
+}
+
+fn add_failure_extras(value: &mut Value, extras: FailureExtras) {
     if let Some(exit_code) = extras.exit_code {
         value["exit_code"] = json!(exit_code);
     }
@@ -616,8 +678,6 @@ fn failure(
     if let Some(stderr_preview) = extras.stderr_preview {
         value["stderr_preview"] = json!(stderr_preview);
     }
-
-    value
 }
 
 fn classify_nu_failure(stderr: &str) -> &'static str {
