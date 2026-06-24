@@ -29,6 +29,14 @@ fn main() -> Result<()> {
             ensure_no_extra_args(args)?;
             smoke_codex_plugin()
         }
+        Some("install-local") => {
+            ensure_no_extra_args(args)?;
+            install_local_command().map(|_| ())
+        }
+        Some("smoke-local") => {
+            ensure_no_extra_args(args)?;
+            smoke_local()
+        }
         Some("__serve-mcp") => {
             ensure_no_extra_args(args)?;
             serve_mcp()
@@ -36,7 +44,7 @@ fn main() -> Result<()> {
         Some(command) => bail!("unknown xtask command: {command}"),
         None => {
             eprintln!(
-                "usage: cargo run -p xtask -- <smoke-mcp|install-codex-plugin|smoke-codex-plugin>"
+                "usage: cargo run -p xtask -- <smoke-mcp|install-codex-plugin|smoke-codex-plugin|install-local|smoke-local>"
             );
             Ok(())
         }
@@ -89,6 +97,35 @@ fn smoke_codex_plugin() -> Result<()> {
     Ok(())
 }
 
+fn install_local_command() -> Result<LocalInstall> {
+    let install = install_local()?;
+    print_local_install_summary(&install);
+    Ok(install)
+}
+
+fn smoke_local() -> Result<()> {
+    let repo_root = repo_root();
+    let local = install_local_command()?;
+    let launch = plugin_mcp_launch(&local.install)?;
+    let client = McpClient::spawn(&launch.command, &launch.args, &launch.cwd)?;
+    let smoke = exercise_mcp(client, &repo_root)?;
+
+    println!("smoke-local ok");
+    println!("  plugin: {}", local.install.plugin_root.display());
+    println!("  mcp_config: {}", local.install.mcp_config_path.display());
+    println!(
+        "  server: {}",
+        command_display(&launch.command, &launch.args)
+    );
+    println!("  process_cwd: {}", launch.cwd.display());
+    println!("  tools: {}", smoke.tool_names.join(", "));
+    println!("  cwd_source: codex_sandbox_state");
+    println!("  cwd: {}", repo_root.display());
+    println!("  nu_version: {}", smoke.nu_version);
+
+    Ok(())
+}
+
 fn install_codex_plugin() -> Result<PluginInstall> {
     let repo_root = repo_root();
     let plugin_root = plugin_root(&repo_root);
@@ -128,6 +165,62 @@ fn install_codex_plugin() -> Result<PluginInstall> {
         plugin_root,
         binary_path,
         mcp_config_path,
+    })
+}
+
+fn install_local() -> Result<LocalInstall> {
+    let source = install_codex_plugin()?;
+    let repo_root = repo_root();
+    let metadata = local_plugin_metadata(&repo_root)?;
+    let codex_home = codex_home()?;
+    let installed_root = codex_home
+        .join("plugins")
+        .join("cache")
+        .join(&metadata.marketplace_name)
+        .join(&metadata.plugin_name)
+        .join(&metadata.plugin_version);
+    let installed_bin_dir = installed_root.join("bin");
+    let installed_binary_path = installed_bin_dir.join(
+        source
+            .binary_path
+            .file_name()
+            .ok_or_else(|| anyhow!("source plugin binary path had no file name"))?,
+    );
+    let installed_mcp_config_path = installed_root.join(".mcp.json");
+
+    copy_dir_contents(
+        &source.plugin_root.join(".codex-plugin"),
+        &installed_root.join(".codex-plugin"),
+    )?;
+    copy_dir_contents(
+        &source.plugin_root.join("skills"),
+        &installed_root.join("skills"),
+    )?;
+    fs::create_dir_all(&installed_bin_dir)
+        .with_context(|| format!("failed to create {}", installed_bin_dir.display()))?;
+    fs::copy(&source.binary_path, &installed_binary_path).with_context(|| {
+        format!(
+            "failed to copy {} to {}",
+            source.binary_path.display(),
+            installed_binary_path.display()
+        )
+    })?;
+    cleanup_old_plugin_binaries(&installed_bin_dir, &installed_binary_path);
+    write_generated_mcp_config(&installed_mcp_config_path, &installed_binary_path)?;
+
+    let plugin_id = format!("{}@{}", metadata.plugin_name, metadata.marketplace_name);
+    let config_status = codex_plugin_config_status(&codex_home, &plugin_id)?;
+
+    Ok(LocalInstall {
+        source,
+        install: PluginInstall {
+            plugin_root: installed_root,
+            binary_path: installed_binary_path,
+            mcp_config_path: installed_mcp_config_path,
+        },
+        plugin_id,
+        codex_home,
+        config_status,
     })
 }
 
@@ -398,6 +491,138 @@ fn ensure_no_extra_args(args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
+fn local_plugin_metadata(repo_root: &Path) -> Result<LocalPluginMetadata> {
+    let marketplace_path = repo_root.join(".agents/plugins/marketplace.json");
+    let marketplace_text = fs::read_to_string(&marketplace_path)
+        .with_context(|| format!("failed to read {}", marketplace_path.display()))?;
+    let marketplace: Value = serde_json::from_str(&marketplace_text).with_context(|| {
+        format!(
+            "marketplace JSON was invalid: {}",
+            marketplace_path.display()
+        )
+    })?;
+    let marketplace_name = required_string(&marketplace, "/name", &marketplace_path)?;
+
+    let plugin_manifest_path = plugin_root(repo_root).join(".codex-plugin/plugin.json");
+    let plugin_manifest_text = fs::read_to_string(&plugin_manifest_path)
+        .with_context(|| format!("failed to read {}", plugin_manifest_path.display()))?;
+    let plugin_manifest: Value =
+        serde_json::from_str(&plugin_manifest_text).with_context(|| {
+            format!(
+                "plugin manifest JSON was invalid: {}",
+                plugin_manifest_path.display()
+            )
+        })?;
+    let plugin_name = required_string(&plugin_manifest, "/name", &plugin_manifest_path)?;
+    let plugin_version = required_string(&plugin_manifest, "/version", &plugin_manifest_path)?;
+
+    Ok(LocalPluginMetadata {
+        marketplace_name,
+        plugin_name,
+        plugin_version,
+    })
+}
+
+fn required_string(value: &Value, pointer: &str, source: &Path) -> Result<String> {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("{} did not include a string at {pointer}", source.display()))
+}
+
+fn codex_home() -> Result<PathBuf> {
+    if let Some(home) = non_empty_env_path("CODEX_HOME") {
+        return Ok(home);
+    }
+
+    let home = if cfg!(windows) {
+        non_empty_env_path("USERPROFILE").or_else(|| non_empty_env_path("HOME"))
+    } else {
+        non_empty_env_path("HOME")
+    };
+
+    home.map(|home| home.join(".codex"))
+        .ok_or_else(|| anyhow!("could not resolve Codex home from CODEX_HOME or user home"))
+}
+
+fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn codex_plugin_config_status(codex_home: &Path, plugin_id: &str) -> Result<CodexConfigStatus> {
+    let config_path = codex_home.join("config.toml");
+    let config = match fs::read_to_string(&config_path) {
+        Ok(config) => config,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CodexConfigStatus::ConfigMissing);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", config_path.display()));
+        }
+    };
+
+    let header = format!("[plugins.\"{plugin_id}\"]");
+    let mut in_section = false;
+    for line in config.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_section {
+                break;
+            }
+            in_section = trimmed == header;
+            continue;
+        }
+        if in_section && trimmed == "enabled = true" {
+            return Ok(CodexConfigStatus::Enabled);
+        }
+        if in_section && trimmed.starts_with("enabled") {
+            return Ok(CodexConfigStatus::Present);
+        }
+    }
+
+    if in_section {
+        Ok(CodexConfigStatus::Present)
+    } else {
+        Ok(CodexConfigStatus::Missing)
+    }
+}
+
+fn copy_dir_contents(source: &Path, destination: &Path) -> Result<()> {
+    ensure!(
+        source.is_dir(),
+        "expected source directory at {}",
+        source.display()
+    );
+    fs::create_dir_all(destination)
+        .with_context(|| format!("failed to create {}", destination.display()))?;
+
+    for entry in fs::read_dir(source)
+        .with_context(|| format!("failed to read directory {}", source.display()))?
+    {
+        let entry = entry?;
+        let source_path = entry.path();
+        let destination_path = destination.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_dir_contents(&source_path, &destination_path)?;
+        } else if file_type.is_file() {
+            fs::copy(&source_path, &destination_path).with_context(|| {
+                format!(
+                    "failed to copy {} to {}",
+                    source_path.display(),
+                    destination_path.display()
+                )
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -461,6 +686,26 @@ fn print_install_summary(install: &PluginInstall) {
     println!("  plugin: {}", install.plugin_root.display());
     println!("  binary: {}", install.binary_path.display());
     println!("  mcp_config: {}", install.mcp_config_path.display());
+}
+
+fn print_local_install_summary(install: &LocalInstall) {
+    println!("install-local ok");
+    println!("  source_plugin: {}", install.source.plugin_root.display());
+    println!(
+        "  installed_plugin: {}",
+        install.install.plugin_root.display()
+    );
+    println!("  binary: {}", install.install.binary_path.display());
+    println!(
+        "  mcp_config: {}",
+        install.install.mcp_config_path.display()
+    );
+    println!("  codex_home: {}", install.codex_home.display());
+    println!("  plugin_id: {}", install.plugin_id);
+    println!("  config: {}", install.config_status);
+    println!(
+        "  restart: currently running MCP server processes continue using their startup binary until Codex starts the plugin again"
+    );
 }
 
 fn command_display(command: &Path, args: &[String]) -> String {
@@ -538,6 +783,38 @@ struct PluginInstall {
     plugin_root: PathBuf,
     binary_path: PathBuf,
     mcp_config_path: PathBuf,
+}
+
+struct LocalInstall {
+    source: PluginInstall,
+    install: PluginInstall,
+    plugin_id: String,
+    codex_home: PathBuf,
+    config_status: CodexConfigStatus,
+}
+
+struct LocalPluginMetadata {
+    marketplace_name: String,
+    plugin_name: String,
+    plugin_version: String,
+}
+
+enum CodexConfigStatus {
+    Enabled,
+    Present,
+    Missing,
+    ConfigMissing,
+}
+
+impl std::fmt::Display for CodexConfigStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Enabled => formatter.write_str("enabled"),
+            Self::Present => formatter.write_str("plugin entry present"),
+            Self::Missing => formatter.write_str("plugin entry missing"),
+            Self::ConfigMissing => formatter.write_str("config.toml missing"),
+        }
+    }
 }
 
 struct McpLaunch {
