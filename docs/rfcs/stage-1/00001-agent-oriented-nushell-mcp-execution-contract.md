@@ -8,7 +8,7 @@ This RFC defines a v1 MCP contract for evaluating Nushell programs with structur
 
 The server invokes a configured `nu` executable directly as a subprocess. Nushell is the execution language because its native commands produce typed values, its pipelines operate on records and tables, its command metadata is inspectable, and its built-ins are designed to behave consistently across platforms.
 
-The v1 contract is call-scoped: every `nu_run` request carries the script, argument record, working directory, timeout, and output limits needed to understand that execution. The server may retain result data for pagination, but it does not rely on hidden REPL state for correctness.
+The v1 contract is call-scoped: every `nu_run` request carries the script, argument record, working directory, timeout, and output limits needed to understand that execution. The server may retain result data and execution provenance for pagination, but it does not rely on hidden REPL state for correctness.
 
 ## Motivation
 
@@ -114,6 +114,10 @@ Optional input:
 - `offset`: row or byte offset to read from.
 - `limit`: maximum rows or bytes to return.
 
+Successful `nu_page` responses report the `cwd` and `cwd_source` from the `nu_run` result that produced the retained data. `nu_page` pages stored result data; it does not execute Nu code and does not re-resolve the workspace cwd.
+
+Missing or expired `result_id` responses report the lookup failure without inventing original execution provenance.
+
 Pagination state is result-scoped. It is not a general REPL history and does not imply that variables, cwd, aliases, or environment mutations persist across `nu_run` calls.
 
 ### Discovery Tools
@@ -138,6 +142,8 @@ The subprocess wrapper is responsible for:
 - enforcing timeout and output-retention policy.
 
 The server is responsible for translating the subprocess result into the MCP response envelope. A successful Nu evaluation can still produce output that is truncated, paginated, or not serializable under the requested response mode; those conditions must be explicit in the response.
+
+When output is retained for pagination, the retained result record includes the serialized output value, original `cwd`, original `cwd_source`, and creation/expiry metadata. The `result_id` identifies that stored result record, not a mutable session.
 
 ## Output Model
 
@@ -185,6 +191,8 @@ For scalar or text output, the response returns the value inline when it fits un
 
 The model should never have to infer whether output was truncated. The response must say what was returned, what was retained, and how to request the next page when more data is available.
 
+Successful `nu_page` responses use the same output shape for the requested slice and return the original `cwd` and `cwd_source` from the retained result record.
+
 ## Failure Model
 
 Failures use structured envelopes rather than only stderr text.
@@ -224,6 +232,7 @@ Native process exits are easiest to classify when the Nu program captures them a
 - The script can read all caller-provided data through `$args` without shell interpolation.
 - Omitted `cwd` uses Codex `sandboxCwd` metadata when available and reports the selected `cwd_source`.
 - Table/list output returns a bounded first page and an actionable `nu_page` continuation when more data exists.
+- Successful `nu_page` responses preserve the original `nu_run` `cwd` and `cwd_source`.
 - Scalar/text output reports truncation explicitly when byte limits are exceeded.
 - Parse errors, evaluation errors, timeouts, serialization failures, and captured native exits produce distinguishable failure envelopes.
 - The server exposes at least one command-discovery/help path sufficient for an agent to choose Nu-native commands for common filesystem and structured-data tasks.
